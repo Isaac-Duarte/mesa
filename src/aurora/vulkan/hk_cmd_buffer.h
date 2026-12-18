@@ -1881,6 +1881,10 @@ struct hk_graphics_state {
    bool shaders_write_memory;
    /* A bound graphics program reads or writes a storage image. */
    bool shaders_use_storage_images;
+   /* Per-stage bitmasks backing shaders_write_memory / shaders_use_storage_images
+    * so hk_cmd_bind_graphics_shader() updates them in O(1). */
+   uint32_t shaders_write_memory_mask;
+   uint32_t shaders_use_storage_images_mask;
 
    struct hk_rendering_state render;
    struct hk_descriptor_state descriptors;
