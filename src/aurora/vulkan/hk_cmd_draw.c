@@ -18915,12 +18915,14 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
             memo->format = hk_format_to_pipe_format(attr.format);
             memo->interchange_align = util_format_get_blocksize(
                agx_vbo_internal_format(memo->format));
+            assert(util_is_power_of_two_nonzero(memo->interchange_align));
+            memo->interchange_shift = util_logbase2(memo->interchange_align);
          }
          clamp = agx_calculate_vbo_clamp(
             vb.addr, memo->format, vb.range,
             dyn->vi_binding_strides[attr.binding], attr.offset, &base);
          stride =
-            dyn->vi_binding_strides[attr.binding] / memo->interchange_align;
+            dyn->vi_binding_strides[attr.binding] >> memo->interchange_shift;
       } else {
          base = AGX_ZERO_PAGE_ADDRESS;
          clamp = 0;
@@ -19964,6 +19966,8 @@ hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(dyn->dirty); ++i) {
       BITSET_WORD w = dyn->dirty[i];
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_CULL_MODE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_CULL_MODE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_FRONT_FACE))
@@ -19972,8 +19976,12 @@ hk_dyn_only_m5_ppp_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSORS))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSORS);
       if (w)
@@ -20577,6 +20585,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                hk_prolog_unaligned_slots(&gfx->fast_link_vs.key.prolog)));
 
       if (vb_admit && !hk_fast_link_vs_uvs_stale(cmd, hw_vs) &&
+          !(unlikely(m5_any_dyn_dirty && IS_DIRTY(DS_STENCIL_WRITE_MASK)) &&
+            hk_g17p_fs_may_read_only_early_reject(dev, fs)) &&
           hk_stat_enabled(hk_pipeline_stat_addr(
              cmd,
              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)) ==
@@ -20584,6 +20594,13 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           hk_line_stipple_active(cmd) ==
              gfx->fast_link_fs.key.prolog.line_stipple) {
          struct hk_descriptor_state *desc = &gfx->descriptors;
+         if (unlikely(m5_any_dyn_dirty && IS_DIRTY(CB_BLEND_CONSTANTS)) &&
+             memcmp(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                    sizeof(dyn->cb.blend_constants)) != 0) {
+            memcpy(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+                   sizeof(dyn->cb.blend_constants));
+            hk_root_mark_dirty(desc);
+         }
          if (vb_dirty) {
             hk_flush_vertex_attribs_root(cmd, sw_vs);
             gfx->dirty &= ~HK_DIRTY_VB;
@@ -20602,7 +20619,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                stencil_active ? (dyn->ds.stencil.front.reference & 0xffu) : 0;
             ppp_fields.back_stencil_reference =
                stencil_active ? (dyn->ds.stencil.back.reference & 0xffu) : 0;
-            if (IS_DIRTY(DS_STENCIL_COMPARE_MASK)) {
+            if (IS_DIRTY(DS_STENCIL_COMPARE_MASK) ||
+                IS_DIRTY(DS_STENCIL_WRITE_MASK)) {
                struct vk_stencil_test_face_state fs_st = dyn->ds.stencil.front;
                struct vk_stencil_test_face_state bs_st = dyn->ds.stencil.back;
                fs_st.compare_mask &= 0xffu;
