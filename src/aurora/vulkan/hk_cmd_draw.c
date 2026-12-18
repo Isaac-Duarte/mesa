@@ -16400,17 +16400,10 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   const struct agx_ppp_hal300_graphics_core *packed =
-      hk_m5_ppp_pack_memo_lookup(cmd, fields);
    struct agx_ppp_hal300_graphics_core state;
-   if (packed) {
-      state = *packed;
-   } else {
-      if (!agx_ppp_hal300_graphics_core_pack(dev->dev.chip, fields, &state)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return false;
-      }
-      hk_m5_ppp_pack_memo_insert(cmd, fields, &state);
+   if (!hk_m5_ppp_pack_memo_get_or_pack(cmd, dev->dev.chip, fields, &state)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
    }
 
    unsigned changed = 0;
@@ -17017,18 +17010,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          }
       }
 
-      const struct agx_ppp_hal300_graphics_core *packed =
-         hk_m5_ppp_pack_memo_lookup(cmd, &fields);
       struct agx_ppp_hal300_graphics_core state;
-      if (packed) {
-         state = *packed;
-      } else {
-         if (!agx_ppp_hal300_graphics_core_pack(dev->dev.chip, &fields,
-                                                &state)) {
-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-            return;
-         }
-         hk_m5_ppp_pack_memo_insert(cmd, &fields, &state);
+      if (!hk_m5_ppp_pack_memo_get_or_pack(cmd, dev->dev.chip, &fields,
+                                           &state)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
       }
       if (linked->variant_source &&
           (agx_get_compiler_debug() & AGX_DBG_SHADERDB)) {

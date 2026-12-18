@@ -4630,17 +4630,19 @@ struct hk_cmd_buffer {
    } ppp_record_cache[HK_PPP_RECORD_CACHE_SIZE];
    bool used_ppp_record_cache;
 
-   /* 4-entry ring of packed M5 HAL300 graphics cores, keyed bytewise on the
-    * zero-initialized fields struct (a pure function of its inputs and the
-    * immutable device chip). Lives outside `state` and stays warm across
-    * command-buffer resets. */
-#define HK_M5_PPP_PACK_MEMO_SIZE 4u
+   /* 16-entry direct-mapped cache of packed M5 HAL300 graphics cores, keyed on
+    * the zero-initialized fields struct with fragment_program normalized to 0
+    * (a pure function of its inputs and the immutable device chip; fragment
+    * program VA changes patch only AGX_PPP_HAL300_PROGRAM_RECORD). Lives
+    * outside `state` and stays warm across command-buffer resets. */
+#define HK_M5_PPP_PACK_MEMO_SIZE 16u
    struct hk_m5_ppp_pack_memo_entry {
+      uint32_t hash;
+      uint64_t fragment_program;
       struct agx_ppp_hal300_graphics_fields fields;
       struct agx_ppp_hal300_graphics_core state;
    } m5_ppp_pack_memo[HK_M5_PPP_PACK_MEMO_SIZE];
-   uint8_t m5_ppp_pack_memo_valid;
-   uint8_t m5_ppp_pack_memo_next;
+   uint16_t m5_ppp_pack_memo_valid;
 
    struct {
       struct hk_upload_stats upload_stats;
@@ -6545,15 +6547,71 @@ hk_ppp_record_cache_insert(struct hk_cmd_buffer *cmd, const void *bytes,
    cmd->used_ppp_record_cache = true;
 }
 
+static inline uint32_t
+hk_m5_ppp_pack_memo_hash(const struct agx_ppp_hal300_graphics_fields *key)
+{
+   const uint8_t *p = (const uint8_t *)key;
+   uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
+   size_t i = 0;
+   for (; i + 8u <= sizeof(*key); i += 8u) {
+      uint64_t w;
+      memcpy(&w, p + i, sizeof(w));
+      h = (h ^ w) * UINT64_C(0xbf58476d1ce4e5b9);
+   }
+   for (; i < sizeof(*key); ++i)
+      h = (h ^ p[i]) * UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 32;
+   return (uint32_t)h;
+}
+
+static inline unsigned
+hk_m5_ppp_pack_memo_slot(uint32_t hash)
+{
+   return (hash ^ (hash >> 16)) & (HK_M5_PPP_PACK_MEMO_SIZE - 1u);
+}
+
+static inline const struct hk_m5_ppp_pack_memo_entry *
+hk_m5_ppp_pack_memo_lookup_entry(
+   const struct hk_cmd_buffer *cmd,
+   const struct agx_ppp_hal300_graphics_fields *key, uint32_t hash)
+{
+   const unsigned slot = hk_m5_ppp_pack_memo_slot(hash);
+   if (cmd->m5_ppp_pack_memo_valid & BITFIELD_BIT(slot)) {
+      const struct hk_m5_ppp_pack_memo_entry *e = &cmd->m5_ppp_pack_memo[slot];
+      if (e->hash == hash && memcmp(&e->fields, key, sizeof(*key)) == 0)
+         return e;
+   }
+   return NULL;
+}
+
 static inline const struct agx_ppp_hal300_graphics_core *
 hk_m5_ppp_pack_memo_lookup(const struct hk_cmd_buffer *cmd,
                            const struct agx_ppp_hal300_graphics_fields *fields)
 {
-   u_foreach_bit(i, cmd->m5_ppp_pack_memo_valid) {
-      if (memcmp(&cmd->m5_ppp_pack_memo[i].fields, fields, sizeof(*fields)) == 0)
-         return &cmd->m5_ppp_pack_memo[i].state;
-   }
+   struct agx_ppp_hal300_graphics_fields key;
+   memcpy(&key, fields, sizeof(key));
+   key.fragment_program = 0;
+   const uint32_t hash = hk_m5_ppp_pack_memo_hash(&key);
+   const struct hk_m5_ppp_pack_memo_entry *e =
+      hk_m5_ppp_pack_memo_lookup_entry(cmd, &key, hash);
+   if (e && e->fragment_program == fields->fragment_program)
+      return &e->state;
    return NULL;
+}
+
+static inline void
+hk_m5_ppp_pack_memo_insert_keyed(
+   struct hk_cmd_buffer *cmd,
+   const struct agx_ppp_hal300_graphics_fields *key, uint32_t hash,
+   uint64_t fragment_program, const struct agx_ppp_hal300_graphics_core *state)
+{
+   const unsigned slot = hk_m5_ppp_pack_memo_slot(hash);
+   struct hk_m5_ppp_pack_memo_entry *e = &cmd->m5_ppp_pack_memo[slot];
+   e->hash = hash;
+   e->fragment_program = fragment_program;
+   memcpy(&e->fields, key, sizeof(e->fields));
+   e->state = *state;
+   cmd->m5_ppp_pack_memo_valid |= BITFIELD_BIT(slot);
 }
 
 static inline void
@@ -6561,11 +6619,40 @@ hk_m5_ppp_pack_memo_insert(struct hk_cmd_buffer *cmd,
                            const struct agx_ppp_hal300_graphics_fields *fields,
                            const struct agx_ppp_hal300_graphics_core *state)
 {
-   const unsigned slot =
-      cmd->m5_ppp_pack_memo_next++ & (HK_M5_PPP_PACK_MEMO_SIZE - 1u);
-   cmd->m5_ppp_pack_memo[slot].fields = *fields;
-   cmd->m5_ppp_pack_memo[slot].state = *state;
-   cmd->m5_ppp_pack_memo_valid |= BITFIELD_BIT(slot);
+   struct agx_ppp_hal300_graphics_fields key;
+   memcpy(&key, fields, sizeof(key));
+   key.fragment_program = 0;
+   const uint32_t hash = hk_m5_ppp_pack_memo_hash(&key);
+   hk_m5_ppp_pack_memo_insert_keyed(cmd, &key, hash, fields->fragment_program,
+                                    state);
+}
+
+static inline bool
+hk_m5_ppp_pack_memo_get_or_pack(
+   struct hk_cmd_buffer *cmd, enum agx_chip chip,
+   const struct agx_ppp_hal300_graphics_fields *fields,
+   struct agx_ppp_hal300_graphics_core *state)
+{
+   struct agx_ppp_hal300_graphics_fields key;
+   memcpy(&key, fields, sizeof(key));
+   key.fragment_program = 0;
+   const uint32_t hash = hk_m5_ppp_pack_memo_hash(&key);
+   const struct hk_m5_ppp_pack_memo_entry *e =
+      hk_m5_ppp_pack_memo_lookup_entry(cmd, &key, hash);
+   if (likely(e != NULL)) {
+      *state = e->state;
+      if (e->fragment_program != fields->fragment_program &&
+          unlikely(!agx_ppp_hal300_graphics_core_patch_program(
+             chip, state, fields->fragment_program)))
+         return false;
+      return true;
+   }
+
+   if (unlikely(!agx_ppp_hal300_graphics_core_pack(chip, fields, state)))
+      return false;
+   hk_m5_ppp_pack_memo_insert_keyed(cmd, &key, hash, fields->fragment_program,
+                                    state);
+   return true;
 }
 
 static inline void
