@@ -11138,28 +11138,37 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
    struct hk_shader *fs = hk_bound_fs(cmd);
 
    /* A new VS/FS pair or sample-count variant may change interpolation. This
-    * assignment does not depend on the fast linked shaders.
+    * assignment does not depend on the fast linked shaders. Skip both
+    * agx_assign_uvs() and the root uvs_index[] scan when the hardware VS and
+    * fragment interpolation masks match what is already installed.
     */
-   gfx->g17p_smooth_memo.valid = false;
-   agx_assign_uvs(&gfx->linked_varyings, &hw_vs->info.uvs,
-                  fs->info.fs.interp.flat | BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT),
-                  fs->info.fs.interp.linear);
+   if (gfx->linked_varyings_vs != hw_vs ||
+       gfx->linked_varyings_flat != fs->info.fs.interp.flat ||
+       gfx->linked_varyings_linear != fs->info.fs.interp.linear) {
+      agx_assign_uvs(&gfx->linked_varyings, &hw_vs->info.uvs,
+                     fs->info.fs.interp.flat |
+                        BITFIELD64_BIT(AGX_LINE_STIPPLE_SLOT),
+                     fs->info.fs.interp.linear);
+      gfx->linked_varyings_vs = hw_vs;
+      gfx->linked_varyings_flat = fs->info.fs.interp.flat;
+      gfx->linked_varyings_linear = fs->info.fs.interp.linear;
 
-   /* The root holds one byte per varying slot while agx_varyings_vs::slots
-    * holds unsigned ints, so the table has to be narrowed element by element;
-    * a byte copy of the first VARYING_SLOT_MAX bytes of the unsigned array
-    * left every slot past POS at the wrong UVS index for any vertex stage
-    * that reads its varying placement from the root (shader objects,
-    * graphics pipeline libraries). */
-   bool uvs_index_changed = false;
-   for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
-      assert(gfx->linked_varyings.slots[i] <= UINT8_MAX);
-      const uint8_t slot = gfx->linked_varyings.slots[i];
-      uvs_index_changed |= desc->root.draw.uvs_index[i] != slot;
-      desc->root.draw.uvs_index[i] = slot;
+      /* The root holds one byte per varying slot while agx_varyings_vs::slots
+       * holds unsigned ints, so the table has to be narrowed element by element;
+       * a byte copy of the first VARYING_SLOT_MAX bytes of the unsigned array
+       * left every slot past POS at the wrong UVS index for any vertex stage
+       * that reads its varying placement from the root (shader objects,
+       * graphics pipeline libraries). */
+      bool uvs_index_changed = false;
+      for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
+         assert(gfx->linked_varyings.slots[i] <= UINT8_MAX);
+         const uint8_t slot = gfx->linked_varyings.slots[i];
+         uvs_index_changed |= desc->root.draw.uvs_index[i] != slot;
+         desc->root.draw.uvs_index[i] = slot;
+      }
+      if (uvs_index_changed)
+         hk_root_mark_dirty(desc);
    }
-   if (uvs_index_changed)
-      hk_root_mark_dirty(desc);
 
    /* Shader replacement changes the logical root only if the selected
     * immutable data address actually changes.  In particular, equivalent

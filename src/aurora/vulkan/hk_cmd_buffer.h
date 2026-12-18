@@ -1578,7 +1578,7 @@ struct hk_g17p_inline_push_loader;
  * range-selecting state (hk_g17p_launch_flags()) and, for a fragment shader,
  * admission inputs derives its ranges from it. Every BO the loader names was
  * retained when it was recorded. */
-#define HK_G17P_LAUNCH_SLOTS 32
+#define HK_G17P_LAUNCH_SLOTS 64
 #define HK_G17P_LAUNCH_ROOT_SET 0xff
 
 static inline unsigned
@@ -1592,7 +1592,7 @@ hk_g17p_launch_slot_index(const struct hk_linked_shader *linked,
       ((uint64_t)(uintptr_t)hw_vs * UINT64_C(0xbf58476d1ce4e5b9));
    h ^= h >> 29;
    h *= UINT64_C(0x94d049bb133111eb);
-   return (unsigned)(h >> 59) & (HK_G17P_LAUNCH_SLOTS - 1);
+   return (unsigned)(h >> 58) & (HK_G17P_LAUNCH_SLOTS - 1);
 }
 
 struct hk_g17p_launch {
@@ -2055,17 +2055,11 @@ struct hk_graphics_state {
    /* Fast linked shader data structures */
    uint64_t varyings;
    struct agx_varyings_vs linked_varyings;
-   /* hk_g17p_smooth_varyings_supported() of the last (linked FS, hardware
-    * VS, topology, provoking) it evaluated against the linked_varyings
-    * above. Cleared whenever linked_varyings is reassigned. */
-   struct {
-      const void *linked;
-      const void *vs;
-      uint32_t topology;
-      uint32_t provoking;
-      bool valid;
-      bool result;
-   } g17p_smooth_memo;
+   /* Inputs that hk_flush_shaders() last passed to agx_assign_uvs() to build
+    * linked_varyings and root.draw.uvs_index[]; NULL until populated. */
+   const struct hk_shader *linked_varyings_vs;
+   uint64_t linked_varyings_flat;
+   uint64_t linked_varyings_linear;
 
    uint32_t linked_dirty;
    struct hk_linked_shader *linked[MESA_SHADER_STAGES];
@@ -2083,9 +2077,25 @@ struct hk_graphics_state {
     * BO remain command-buffer-owned. Submission never mutates or consults this
     * cache. */
    struct hk_g17p_graphics_ioto_cache_entry g17p_ioto[3];
-   uint32_t g17p_launch_valid_mask[2];
+   uint64_t g17p_launch_valid_mask[2];
    uint32_t g17p_combined_sampler_valid_mask;
+   uint16_t g17p_smooth_memo_valid_mask;
    struct hk_g17p_launch g17p_launch[2][HK_G17P_LAUNCH_SLOTS];
+#define HK_G17P_SMOOTH_MEMO_SLOTS 16u
+   /* 16-entry direct-mapped cache of hk_g17p_smooth_varyings_supported()
+    * results, keyed by (linked FS, hardware VS, FS interp masks, topology,
+    * provoking, mesh) so pipeline switches reuse prior checks without
+    * re-walking cf->bindings[]. Guarded by g17p_smooth_memo_valid_mask. */
+   struct {
+      const void *linked;
+      const void *vs;
+      uint64_t fs_flat;
+      uint64_t fs_linear;
+      uint8_t topology;
+      uint8_t provoking;
+      bool mesh;
+      bool result;
+   } g17p_smooth_memo[HK_G17P_SMOOTH_MEMO_SLOTS];
    /* Exact command-buffer-owned uploads for combined texture/sampler pointer
     * pairs.  Shader/material switches may revisit the same pair thousands of
     * times; a fresh upload address would otherwise force a fresh Ioto program
@@ -2263,9 +2273,9 @@ static inline bool
 hk_g17p_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
                           unsigned slot)
 {
-   static_assert(HK_G17P_LAUNCH_SLOTS <= 32,
-                 "g17p_launch_valid_mask requires <= 32 slots");
-   return (gfx->g17p_launch_valid_mask[stage] & BITFIELD_BIT(slot)) != 0;
+   static_assert(HK_G17P_LAUNCH_SLOTS <= 64,
+                 "g17p_launch_valid_mask requires <= 64 slots");
+   return (gfx->g17p_launch_valid_mask[stage] & BITFIELD64_BIT(slot)) != 0;
 }
 
 static inline void
@@ -2273,9 +2283,9 @@ hk_g17p_launch_slot_set_valid(struct hk_graphics_state *gfx, unsigned stage,
                               unsigned slot, bool valid)
 {
    if (valid)
-      gfx->g17p_launch_valid_mask[stage] |= BITFIELD_BIT(slot);
+      gfx->g17p_launch_valid_mask[stage] |= BITFIELD64_BIT(slot);
    else
-      gfx->g17p_launch_valid_mask[stage] &= ~BITFIELD_BIT(slot);
+      gfx->g17p_launch_valid_mask[stage] &= ~BITFIELD64_BIT(slot);
 }
 
 static inline bool
